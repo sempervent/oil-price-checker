@@ -1,0 +1,216 @@
+# Local stack: single public entry Traefik :9567 (see docs/local-ingress-routing.md).
+# Optional host ports for DB/Redis/API/Mailhog: copy docker-compose.override.ports.example.yml
+# to docker-compose.override.yml (gitignored) or merge:  docker compose -f docker-compose.yml -f docker-compose.override.ports.example.yml up
+
+services:
+  traefik:
+    image: traefik:v3.3
+    restart: unless-stopped
+    command:
+      - --api.dashboard=true
+      # Dev-only: dashboard + raw API without auth. Disable for stricter environments; see docs/local-ingress-routing.md.
+      - --api.insecure=true
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=oil_tracker_net
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      - --entrypoints.web.address=:9567
+      - --log.level=INFO
+    ports:
+      - "9567:9567"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ../deploy/traefik/dynamic:/etc/traefik/dynamic:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    networks:
+      - oil_tracker
+
+  postgres:
+    image: postgis/postgis:16-3.4
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: opt
+      POSTGRES_PASSWORD: opt
+      POSTGRES_DB: oil_tracker
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U opt -d oil_tracker"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - oil_tracker
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - oil_tracker
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    restart: unless-stopped
+    networks:
+      - oil_tracker
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=oil_tracker_net
+      - traefik.http.services.mailhog.loadbalancer.server.port=8025
+      - traefik.http.routers.mailhog-path.rule=(Host(`localhost`) || Host(`127.0.0.1`) || Host(`app.localhost`)) && PathPrefix(`/mailhog`)
+      - traefik.http.routers.mailhog-path.entrypoints=web
+      - traefik.http.routers.mailhog-path.middlewares=mailhog-stripprefix@file
+      - traefik.http.routers.mailhog-path.priority=80
+      - traefik.http.routers.mailhog-path.service=mailhog
+      - traefik.http.routers.mailhog-host.rule=Host(`mail.localhost`)
+      - traefik.http.routers.mailhog-host.entrypoints=web
+      - traefik.http.routers.mailhog-host.priority=95
+      - traefik.http.routers.mailhog-host.service=mailhog
+
+  backend:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    environment:
+      ENVIRONMENT: dev
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: opt
+      POSTGRES_PASSWORD: opt
+      POSTGRES_DB: oil_tracker
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@example.com}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-ChangeMeAdmin!123}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      SMTP_HOST: mailhog
+      SMTP_PORT: "1025"
+      CORS_ORIGINS: '["http://localhost:9567","http://127.0.0.1:9567","http://localhost:5173","http://localhost:8080","http://app.localhost:9567","http://api.localhost:9567"]'
+      READINESS_CHECK_MIGRATIONS: "true"
+      LOG_FORMAT: json
+      AAA_INGESTION_ENABLED: "true"
+      SLOWAPI_STORAGE_URI: redis://redis:6379/2
+      AUTH_REFRESH_COOKIE_ENABLED: "true"
+      AUTH_CSRF_ENABLED: "true"
+      UVICORN_FORWARDED_ALLOW_IPS: "*"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - oil_tracker
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=oil_tracker_net
+      - traefik.http.services.backend.loadbalancer.server.port=8000
+      - traefik.http.routers.api-backend.rule=((Host(`localhost`) || Host(`127.0.0.1`) || Host(`app.localhost`)) && (PathPrefix(`/api`) || PathPrefix(`/internal`) || PathPrefix(`/health`) || PathPrefix(`/docs`) || PathPrefix(`/redoc`) || Path(`/openapi.json`))) || Host(`api.localhost`)
+      - traefik.http.routers.api-backend.entrypoints=web
+      - traefik.http.routers.api-backend.priority=100
+      - traefik.http.routers.api-backend.service=backend
+      - traefik.http.routers.metrics-alias.rule=(Host(`localhost`) || Host(`127.0.0.1`) || Host(`app.localhost`) || Host(`api.localhost`)) && Path(`/metrics`)
+      - traefik.http.routers.metrics-alias.entrypoints=web
+      - traefik.http.routers.metrics-alias.priority=100
+      - traefik.http.routers.metrics-alias.middlewares=metrics-to-internal@file
+      - traefik.http.routers.metrics-alias.service=backend
+
+  celery-worker:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.worker
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: dev
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: opt
+      POSTGRES_PASSWORD: opt
+      POSTGRES_DB: oil_tracker
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      AAA_INGESTION_ENABLED: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    networks:
+      - oil_tracker
+
+  celery-beat:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.beat
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: dev
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: opt
+      POSTGRES_PASSWORD: opt
+      POSTGRES_DB: oil_tracker
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      AAA_INGESTION_ENABLED: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    networks:
+      - oil_tracker
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE: /api/v1
+    restart: unless-stopped
+    depends_on:
+      - backend
+    networks:
+      - oil_tracker
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=oil_tracker_net
+      - traefik.http.services.frontend.loadbalancer.server.port=80
+      - traefik.http.routers.frontend.rule=(Host(`localhost`) || Host(`127.0.0.1`) || Host(`app.localhost`)) && PathPrefix(`/`)
+      - traefik.http.routers.frontend.entrypoints=web
+      - traefik.http.routers.frontend.priority=1
+      - traefik.http.routers.frontend.service=frontend
+
+volumes:
+  pgdata:
+
+networks:
+  oil_tracker:
+    name: oil_tracker_net

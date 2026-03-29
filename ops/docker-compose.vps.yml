@@ -1,0 +1,229 @@
+# Single-node VPS: Traefik TLS (Let's Encrypt) + strict public routing only.
+# Does NOT expose: Mailhog, Traefik dashboard (default), /internal, /metrics, OpenAPI (when EXPOSE_OPENAPI=false).
+#
+# Prerequisites:
+#   DNS A/AAAA for ${PUBLIC_HOST} → this server; ports 80+443 open for ACME + HTTPS.
+#
+# Usage:
+#   cp .env.production.example .env.production   # fill PUBLIC_HOST, ACME_EMAIL, CORS_ORIGINS, secrets
+#   docker compose -f ops/docker-compose.vps.yml --env-file .env.production up -d --build
+#
+# Docs: docs/vps-deployment.md, docs/external-exposure-audit.md
+
+services:
+  traefik:
+    image: traefik:v3.3
+    restart: unless-stopped
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL for Let's Encrypt}
+      ACME_CA_SERVER: ${ACME_CA_SERVER:-https://acme-v02.api.letsencrypt.org/directory}
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=oil_vps_public
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.web.http.redirections.entryPoint.to=websecure
+      - --entrypoints.web.http.redirections.entryPoint.scheme=https
+      - --entrypoints.web.http.redirections.entryPoint.permanent=true
+      - --certificatesresolvers.le.acme.email=${ACME_EMAIL}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.httpchallenge.entrypoint=web
+      - --certificatesresolvers.le.acme.caserver=${ACME_CA_SERVER}
+      # Dashboard OFF by default (no --api.insecure). Enable only via override + loopback bind — see docs/vps-deployment.md
+      - --log.level=${TRAEFIK_LOG_LEVEL:-INFO}
+      - --accesslog=true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ../deploy/traefik/dynamic-vps:/etc/traefik/dynamic:ro
+      - traefik_acme:/letsencrypt
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    networks:
+      - oil_vps_public
+
+  postgres:
+    image: postgis/postgis:16-3.4
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-opt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-oil_tracker}
+    volumes:
+      - pgdata_vps:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-opt} -d ${POSTGRES_DB:-oil_tracker}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks:
+      - oil_vps_public
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata_vps:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - oil_vps_public
+
+  backend:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-opt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:-oil_tracker}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY min 32 chars}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:?}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      READINESS_CHECK_MIGRATIONS: "true"
+      LOG_FORMAT: json
+      SLOWAPI_STORAGE_URI: redis://redis:6379/2
+      AUTH_REFRESH_COOKIE_ENABLED: "true"
+      AUTH_CSRF_ENABLED: "true"
+      AUTH_COOKIE_SECURE: "true"
+      AUTH_COOKIE_SAMESITE: lax
+      CORS_ORIGINS: ${CORS_ORIGINS:?set CORS_ORIGINS JSON e.g. [\"https://your.host\"]}
+      AAA_INGESTION_ENABLED: ${AAA_INGESTION_ENABLED:-false}
+      OPT_BOOTSTRAP_ON_START: "true"
+      UVICORN_FORWARDED_ALLOW_IPS: "*"
+      EXPOSE_OPENAPI: ${EXPOSE_OPENAPI:-false}
+      EXPOSE_METRICS: "true"
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM: ${SMTP_FROM:-noreply@example.com}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-5}
+      DATABASE_MAX_OVERFLOW: ${DATABASE_MAX_OVERFLOW:-10}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - oil_vps_public
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=oil_vps_public
+      - traefik.http.services.backend.loadbalancer.server.port=8000
+      - traefik.http.routers.api-public.rule=Host(`${PUBLIC_HOST:?set PUBLIC_HOST}`) && (PathPrefix(`/api`) || Path(`/healthz`) || Path(`/health/live`))
+      - traefik.http.routers.api-public.entrypoints=websecure
+      - traefik.http.routers.api-public.priority=100
+      - traefik.http.routers.api-public.tls=true
+      - traefik.http.routers.api-public.tls.certresolver=le
+      - traefik.http.routers.api-public.middlewares=vps-edge-chain@file
+      - traefik.http.routers.api-public.service=backend
+
+  celery-worker:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.worker
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-opt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:-oil_tracker}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SECRET_KEY: ${SECRET_KEY:?}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      AAA_INGESTION_ENABLED: ${AAA_INGESTION_ENABLED:-false}
+      OPT_BOOTSTRAP_ON_START: "true"
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-5}
+      DATABASE_MAX_OVERFLOW: ${DATABASE_MAX_OVERFLOW:-10}
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - oil_vps_public
+
+  celery-beat:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.beat
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-opt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:-oil_tracker}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SECRET_KEY: ${SECRET_KEY:?}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      AAA_INGESTION_ENABLED: ${AAA_INGESTION_ENABLED:-false}
+      OPT_BOOTSTRAP_ON_START: "true"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - oil_vps_public
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE: /api/v1
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - oil_vps_public
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=oil_vps_public
+      - traefik.http.services.frontend.loadbalancer.server.port=80
+      - traefik.http.routers.frontend-public.rule=Host(`${PUBLIC_HOST}`) && PathPrefix(`/`)
+      - traefik.http.routers.frontend-public.entrypoints=websecure
+      - traefik.http.routers.frontend-public.priority=1
+      - traefik.http.routers.frontend-public.tls=true
+      - traefik.http.routers.frontend-public.tls.certresolver=le
+      - traefik.http.routers.frontend-public.middlewares=vps-edge-chain@file
+      - traefik.http.routers.frontend-public.service=frontend
+
+volumes:
+  pgdata_vps:
+  redisdata_vps:
+  traefik_acme:
+
+networks:
+  oil_vps_public:
+    name: oil_vps_public

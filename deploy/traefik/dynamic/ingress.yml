@@ -1,0 +1,36 @@
+# DEV / LOCAL ONLY — Traefik file provider (with ops/docker-compose.yml :9567).
+# Contains api@internal dashboard routes. Do NOT mount this file tree on an internet-facing Traefik;
+# use deploy/traefik/dynamic-vps/ + ops/docker-compose.vps.yml instead (see docs/external-exposure-audit.md).
+# See docs/local-ingress-routing.md
+
+http:
+  middlewares:
+    mailhog-stripprefix:
+      stripPrefix:
+        prefixes:
+          - /mailhog
+    traefik-stripprefix:
+      stripPrefix:
+        prefixes:
+          - /traefik
+    metrics-to-internal:
+      replacePath:
+        path: /internal/metrics
+
+  routers:
+    # Dashboard: http://localhost:9567/traefik/dashboard/ (path) or http://traefik.localhost:9567/dashboard/
+    traefik-dashboard-path:
+      entryPoints:
+        - web
+      priority: 90
+      rule: (Host(`localhost`) || Host(`127.0.0.1`)) && PathPrefix(`/traefik`)
+      middlewares:
+        - traefik-stripprefix
+      service: api@internal
+
+    traefik-dashboard-host:
+      entryPoints:
+        - web
+      priority: 95
+      rule: Host(`traefik.localhost`)
+      service: api@internal

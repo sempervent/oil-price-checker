@@ -1,0 +1,171 @@
+# Production-like stack: TLS at edge, stricter env, no published DB ports by default.
+# Usage:
+#   cp .env.production.example .env.production   # fill secrets
+#   docker compose -f ops/docker-compose.prod.yml --env-file .env.production up -d --build
+#
+# TLS: place fullchain.pem + privkey.pem in ops/nginx/certs/ (see deploy/nginx/README.md).
+
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-opt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-oil_tracker}
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-opt} -d ${POSTGRES_DB:-oil_tracker}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks:
+      - oil_internal
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata_prod:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - oil_internal
+
+  backend:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-opt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:-oil_tracker}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY min 32 chars}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:?}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      READINESS_CHECK_MIGRATIONS: "true"
+      LOG_FORMAT: json
+      SLOWAPI_STORAGE_URI: redis://redis:6379/2
+      AUTH_REFRESH_COOKIE_ENABLED: "true"
+      AUTH_CSRF_ENABLED: "true"
+      AUTH_COOKIE_SECURE: "true"
+      AUTH_COOKIE_SAMESITE: lax
+      CORS_ORIGINS: ${CORS_ORIGINS:-["https://localhost"]}
+      AAA_INGESTION_ENABLED: ${AAA_INGESTION_ENABLED:-false}
+      OPT_BOOTSTRAP_ON_START: "true"
+      EXPOSE_OPENAPI: ${EXPOSE_OPENAPI:-false}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-5}
+      DATABASE_MAX_OVERFLOW: ${DATABASE_MAX_OVERFLOW:-10}
+      UVICORN_FORWARDED_ALLOW_IPS: ${UVICORN_FORWARDED_ALLOW_IPS:-*}
+    expose:
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    networks:
+      - oil_internal
+
+  celery-worker:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.worker
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-opt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:-oil_tracker}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SECRET_KEY: ${SECRET_KEY:?}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      AAA_INGESTION_ENABLED: ${AAA_INGESTION_ENABLED:-false}
+      OPT_BOOTSTRAP_ON_START: "true"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - oil_internal
+
+  celery-beat:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile.beat
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-opt}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:-oil_tracker}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      SECRET_KEY: ${SECRET_KEY:?}
+      EIA_API_KEY: ${EIA_API_KEY:-}
+      AAA_INGESTION_ENABLED: ${AAA_INGESTION_ENABLED:-false}
+      OPT_BOOTSTRAP_ON_START: "true"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - oil_internal
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    expose:
+      - "80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - oil_internal
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ../deploy/nginx/nginx.prod.conf:/etc/nginx/nginx.conf:ro
+      - ../deploy/nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - frontend
+      - backend
+    networks:
+      - oil_internal
+
+volumes:
+  pgdata_prod:
+  redisdata_prod:
+
+networks:
+  oil_internal:
+    name: oil_tracker_prod_internal

@@ -1,0 +1,20 @@
+# Used only with ops/docker-compose.vps.yml (public internet edge).
+# Defense in depth: body limits + coarse rate limit before traffic hits FastAPI.
+
+http:
+  middlewares:
+    vps-body-limit:
+      buffering:
+        maxRequestBodyBytes: 10485760
+        memRequestBodyBytes: 2097152
+    # ~100 requests/min per client IP (token bucket); burst allows short spikes.
+    vps-edge-ratelimit:
+      rateLimit:
+        average: 100
+        period: 1m
+        burst: 150
+    vps-edge-chain:
+      chain:
+        middlewares:
+          - vps-edge-ratelimit
+          - vps-body-limit
